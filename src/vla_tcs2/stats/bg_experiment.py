@@ -1,8 +1,4 @@
-"""Shared one-episode Goal runner: Phase N magnitude and Phase O RTL observation.
-
-The production model, quantizer, calibration, runtime labels and evaluation are
-reused unchanged. All p values are observed during the same rollout.
-"""
+"""One-episode Goal runner for the Phase N/O bit groups and Phase P input capture."""
 import argparse
 import importlib.metadata
 import json
@@ -15,6 +11,7 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[3]
 BASE = ROOT / 'experiments/2026-11-09_phaseL_int8-goal'
+PHASE_O = ROOT / 'experiments/2026-11-12_phaseO_rtl-bg-aw-sweep'
 from vla_tcs2.stats.goal_protocol import expected_ids, require, digest, write, audit_scales
 from vla_tcs2.stats.bit_group import BitGroupCollector, P_VALUES, observe_modules
 from vla_tcs2.stats.rtl_bit_group import PA_PW_PAIRS, RTLBitGroupCollector
@@ -46,6 +43,27 @@ def load_config(experiment, protocol):
         value['evaluation']['env']['task_ids'] = [0]
         value['evaluation']['n_episodes'] = 1
     require(normalized == old, 'Quantization/model/calibration changed from latest INT experiment')
+    return cfg
+
+
+def load_capture_config(experiment, layer_index):
+    cfg = load_config(PHASE_O, 'rtl')
+    del cfg['bit_group_probe']
+    capture = yaml.safe_load((experiment / 'configs/capture.yaml').read_text())
+    if layer_index is not None:
+        capture['module_id'] = f'expert.layers.{layer_index}.mlp.gate_proj'
+    gates = {f'expert.layers.{i}.mlp.gate_proj' for i in range(16)}
+    require(capture['module_id'] in gates, 'Expected one Expert gate_proj')
+    require(capture['action_chunk_index'] == 0 and capture['denoise_steps'] == 10
+            and cfg['model']['overrides']['num_steps'] == capture['denoise_steps'],
+            'Expected the first action chunk with ten denoising steps')
+    evaluation = cfg['evaluation']
+    require(evaluation['env']['type'] == 'libero' and evaluation['env']['task'] == 'libero_goal'
+            and evaluation['seed'] == 1000 and evaluation['batch_size'] == 1,
+            'Expected one LIBERO Goal rollout with seed 1000 and batch size 1')
+    cfg['output_dir'] = f'outputs/{experiment.name}'
+    cfg['quantization']['scale_dir'] = f'scales/{experiment.name}'
+    cfg['input_capture'] = capture
     return cfg
 
 
@@ -117,8 +135,13 @@ def check_coverage(collector):
 
 
 def run(args, experiment, protocol):
-    cfg = load_config(experiment, protocol)
+    capture_inputs = protocol == 'expert-capture'
+    cfg = load_capture_config(experiment, args.layer_index) if capture_inputs else load_config(experiment, protocol)
     if args.preflight:
+        if capture_inputs:
+            print(f"PASS (configuration): Goal task 0, seed 1000, first chunk, "
+                  f"steps 0..9, {cfg['input_capture']['module_id']}")
+            return
         print(f'PASS: {protocol} BG protocol, A8W8O8/A8W4O8, QK/PV INT8, Goal task 0 x 1 episode')
         if protocol == 'rtl':
             print('pa/pw: ' + ', '.join(f'{a}/{w}' for a, w in PA_PW_PAIRS))
@@ -157,12 +180,14 @@ def run(args, experiment, protocol):
     source_files = (sorted((ROOT / 'src').rglob('*.py')) + sorted((experiment / 'scripts').glob('*'))
                     + sorted((BASE / 'scripts').glob('*.py'))
                     + sorted((ROOT / 'lerobot_current/src').rglob('*.py')))
+    if capture_inputs:
+        source_files += [experiment / 'configs/capture.yaml', PHASE_O / 'configs/a8w4_expert_task0.yaml']
     meta = {'status': 'running', 'versions': versions, 'snapshot_revision': snapshot.name,
             'calibration': 'validated Phase L reuse' if reuse else 'fresh, matched 8 demonstrations',
             'source_commit': subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip(),
             'source_hashes': {str(p.relative_to(ROOT)): digest(p) for p in source_files if p.is_file()},
             'config_sha256': digest(out / 'config.yaml'), 'probe_protocol': protocol,
-            'probe': cfg['bit_group_probe']}
+            'probe': cfg['input_capture' if capture_inputs else 'bit_group_probe']}
     write(out / 'execution.json', meta)
     try:
         set_seed(cfg['calibration']['seed'])
@@ -188,22 +213,41 @@ def run(args, experiment, protocol):
         wrapper.set_mode('quant_forward')
         require(all(m.mode == 'quant_forward' for m in modules), 'Wrong runtime mode')
         model.reset()
-        collector = (BitGroupCollector(cfg['bit_group_probe']['p_values']) if protocol == 'magnitude'
-                     else RTLBitGroupCollector())
-        if protocol == 'rtl':
-            collector.collect_weights(modules)
-            require(set(collector.weight_manifest) == set(linear), 'Missing static weights')
-        with observe_modules(modules, collector):
+        if capture_inputs:
+            from vla_tcs2.hardware.paper.expert_linear_capture import ExpertLinearCapture
+            from vla_tcs2.hardware.paper.verify_expert_capture import verify_trace
+            from vla_tcs2.hardware.quant_observer import observe_outlier_linear
+
+            capture = cfg['input_capture']
+            mid = capture['module_id']
+            target, = [m for m in modules if isinstance(m, QuantizedLinear) and m.module_id == mid]
+            collector = ExpertLinearCapture(out / 'trace', mid, steps=capture['denoise_steps'])
+            observation = observe_outlier_linear(target, collector.observe)
+        else:
+            collector = (BitGroupCollector(cfg['bit_group_probe']['p_values']) if protocol == 'magnitude'
+                         else RTLBitGroupCollector())
+            if protocol == 'rtl':
+                collector.collect_weights(modules)
+                require(set(collector.weight_manifest) == set(linear), 'Missing static weights')
+            observation = observe_modules(modules, collector)
+        with observation:
             result = evaluate(model, cfg, out / 'eval')
-        coverage = check_coverage(collector)
         require(result['overall']['n_episodes'] == 1, 'Expected exactly one episode')
         require(audit_scales(modules, scale_dir) == audit, 'Runtime changed scales')
-        collector.export(out / 'bit_groups')
-        write(out / 'coverage.json', coverage)
+        if capture_inputs:
+            collector.finish()
+            write(out / 'verification.json', verify_trace(out / 'trace'))
+        else:
+            coverage = check_coverage(collector)
+            collector.export(out / 'bit_groups')
+            write(out / 'coverage.json', coverage)
         meta['status'] = 'PASS'
         write(out / 'execution.json', meta)
         write(out / 'completed.json', {'status': 'PASS'})
-        print((out / 'bit_groups/summary.md').read_text())
+        if capture_inputs:
+            print(f"Captured {mid} in {out / 'trace/manifest.json'}")
+        else:
+            print((out / 'bit_groups/summary.md').read_text())
     except Exception as exc:
         write(out / 'execution.json', dict(meta, status='failed', error=str(exc)))
         raise
@@ -216,6 +260,9 @@ def main(experiment, protocol, argv=None):
     mode.add_argument('--preflight', action='store_true', help='CPU-only configuration check')
     mode.add_argument('--check-env', action='store_true', help='Check CUDA / model environment only')
     parser.add_argument('--output-dir', type=Path)
+    if protocol == 'expert-capture':
+        parser.add_argument('--layer-index', type=int, choices=range(16),
+                            help='Expert gate_proj layer index (default from capture.yaml)')
     calibration = parser.add_mutually_exclusive_group()
     calibration.add_argument('--reuse-from', type=Path, help='Completed Phase L output root with matching scales/audit')
     calibration.add_argument('--fresh-calibration', action='store_true')

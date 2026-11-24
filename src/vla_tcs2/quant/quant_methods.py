@@ -27,7 +27,7 @@ entries in scale_methods:
 from __future__ import annotations
 
 from typing import Callable, Optional
-from vla_tcs2.hardware.quant_observer import emit_quantized_operands
+from vla_tcs2.hardware.quant_observer import emit_quantized_operands, outlier_linear_observer
 from vla_tcs2.stats.bit_group import emit_activation_code
 
 import torch
@@ -308,6 +308,7 @@ def quant_forward_with_outlier(layer, x, stat_collector=None) -> torch.Tensor:
     """Quantized forward with outlier channels/elements kept in FP."""
     outliermore = True
     ratio = layer.outlier_ratio
+    capture = outlier_linear_observer(layer)
 
     channel_mask = get_outlier_mask_channel(x, ratio)
 
@@ -317,7 +318,8 @@ def quant_forward_with_outlier(layer, x, stat_collector=None) -> torch.Tensor:
     if outliermore:
         w_outlier_mask = get_outlier_mask_1d(layer.weight, ratio)
         w_channel_mask = w_channel_mask | w_outlier_mask
-        del w_outlier_mask
+        if capture is None:
+            del w_outlier_mask
 
     x_fp = x * x_channel_mask.to(torch.float32)        # outlier activations, FP
     x_normal_fp = x * (~x_channel_mask).to(dtype=x.dtype)
@@ -421,6 +423,11 @@ def quant_forward_with_outlier(layer, x, stat_collector=None) -> torch.Tensor:
     w_sim_fp32 = w_sim.to(torch.float32)
 
     out_qa_qb = F.linear(x_sim_fp32, w_sim_fp32, bias_sim)  # normal part, INT32 range
+    if capture is not None:
+        capture(layer, raw_input=x, a_code=x_sim, w_code=w_sim,
+                a_protected=channel_mask, static_w_protected=w_outlier_mask,
+                normal_output=out_qa_qb, bias_code=bias_sim)
+        del w_outlier_mask
     out_fa_fb = F.linear(x_fp, w_fp)                         # outlier part, FP32
     out_fa_qb = F.linear(x_fp, w_sim_fp32)                   # x FP, w quantized
     out_qa_fb = F.linear(x_sim_fp32, w_fp)                   # x quantized, w FP
