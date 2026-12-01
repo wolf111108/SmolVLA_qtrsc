@@ -7,18 +7,22 @@ _OBSERVER = ContextVar("hardware_quant_observer", default=None)
 
 
 @contextmanager
-def observe_outlier_linear(layer, callback):
+def bind_module_observer(layer, attribute, callback):
     """Bind to the module so LIBERO policy worker threads see the observer."""
     missing = object()
-    previous = getattr(layer, "_outlier_linear_observer", missing)
-    layer._outlier_linear_observer = callback
+    previous = getattr(layer, attribute, missing)
+    setattr(layer, attribute, callback)
     try:
         yield
     finally:
         if previous is missing:
-            del layer._outlier_linear_observer
+            delattr(layer, attribute)
         else:
-            layer._outlier_linear_observer = previous
+            setattr(layer, attribute, previous)
+
+
+def observe_outlier_linear(layer, callback):
+    return bind_module_observer(layer, "_outlier_linear_observer", callback)
 
 
 def outlier_linear_observer(layer):

@@ -1056,6 +1056,9 @@ def matmul_quant_forward_with_outlier(layer, A, B, stat_collector=None) -> torch
     B_sim_fp32 = B_sim.to(torch.float32)
 
     out_qa_qb = torch.matmul(A_sim_fp32, B_sim_fp32)
+    sample = getattr(layer, "_outlier_matmul_observer", None)
+    if sample is not None:
+        sample(layer, a_code=A_sim, b_code=B_sim, normal_output=out_qa_qb)
     out_fa_fb = torch.matmul(A_fp, B_fp)
     out_fa_qb = torch.matmul(A_fp, B_sim_fp32)
     out_qa_fb = torch.matmul(A_sim_fp32, B_fp)

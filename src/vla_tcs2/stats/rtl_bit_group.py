@@ -160,7 +160,8 @@ class RTLBitGroupCollector:
     QK/PV B are runtime activations, never static parameters. Weight-side BG
     skipping and BG4 are analytical extensions, not implemented chipds speedups.
     """
-    def __init__(self):
+    def __init__(self, pa_values=PA_VALUES):
+        self.pa_values = tuple(pa_values)
         self.counts = defaultdict(lambda: dict.fromkeys(COUNTERS, 0))
         self.shapes = defaultdict(set)
         self.observed_calls = defaultdict(int)
@@ -191,9 +192,11 @@ class RTLBitGroupCollector:
         mask = protected.detach().to(device='cpu').numpy()
         axis = -1 if role == 'B' and mid.endswith('.qk') else -2
         key = (comp, mid, phase, step, ctx['attention_kind'], role)
-        self._add(key, count_rtl_bit_groups(array, mask, PA_VALUES, lane_axis=axis))
+        rows = count_rtl_bit_groups(array, mask, self.pa_values, lane_axis=axis)
+        self._add(key, rows)
         self.observed_calls[key] += 1
         self.shapes[key].add(tuple(code.shape))
+        return rows
 
     def collect_weight_codes(self, module_id, codes, source_bits):
         """[out_features, in_features]; pw spans output channels at fixed K."""

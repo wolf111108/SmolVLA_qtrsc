@@ -113,7 +113,7 @@ def validate_reuse(previous, cfg):
     return source, entries
 
 
-def check_coverage(collector):
+def check_coverage(collector, *, static_weights=True):
     linear, mm = expected_ids()
     expected = set()
     for mid in linear | mm:
@@ -127,7 +127,7 @@ def check_coverage(collector):
             'calls': sum(collector.observed_calls.values()),
             'shapes': [{'module_id': k[1], 'phase': k[2], 'flow_step': k[3], 'role': k[5],
                         'shapes': sorted(v)} for k, v in sorted(collector.shapes.items())]}
-    if isinstance(collector, RTLBitGroupCollector):
+    if static_weights and isinstance(collector, RTLBitGroupCollector):
         require(set(collector.weight_manifest) == set(linear), 'Static weight coverage must be exactly 224 Linear sites')
         report['static_weight_sites'] = len(collector.weight_manifest)
         report['pa_pw_pairs'] = [list(x) for x in PA_PW_PAIRS]
@@ -136,13 +136,27 @@ def check_coverage(collector):
 
 def run(args, experiment, protocol):
     capture_inputs = protocol == 'expert-capture'
-    cfg = load_capture_config(experiment, args.layer_index) if capture_inputs else load_config(experiment, protocol)
+    block_profile = protocol == 'block-profile'
+    if block_profile:
+        from vla_tcs2.stats.block_profile import BlockProfile
+        cfg = load_config(PHASE_O, 'rtl')
+        cfg['output_dir'] = f'outputs/{experiment.name}'
+        cfg['bit_group_probe'] = {'encoding': 'rtl_bipolar_lsb_compensated', 'p': 8,
+                                  'group_bits': 2, 'tolerance_pp': args.tolerance_pp,
+                                  'sample_chunk': 0, 'expert_sample_step': 0}
+        require(0 <= args.tolerance_pp <= 100, 'Expected tolerance in [0,100] percentage points')
+    elif capture_inputs:
+        cfg = load_capture_config(experiment, args.layer_index)
+    else:
+        cfg = load_config(experiment, protocol)
     if args.preflight:
         if capture_inputs:
             print(f"PASS (configuration): Goal task 0, seed 1000, first chunk, "
                   f"steps 0..9, {cfg['input_capture']['module_id']}")
             return
         print(f'PASS: {protocol} BG protocol, A8W8O8/A8W4O8, QK/PV INT8, Goal task 0 x 1 episode')
+        if block_profile:
+            print(f'P8/C256, BG2 x 4 planes, 16 blocks x 9 GEMMs per component; threshold {args.tolerance_pp:g} pp')
         if protocol == 'rtl':
             print('pa/pw: ' + ', '.join(f'{a}/{w}' for a, w in PA_PW_PAIRS))
         return
@@ -182,6 +196,8 @@ def run(args, experiment, protocol):
                     + sorted((ROOT / 'lerobot_current/src').rglob('*.py')))
     if capture_inputs:
         source_files += [experiment / 'configs/capture.yaml', PHASE_O / 'configs/a8w4_expert_task0.yaml']
+    if block_profile:
+        source_files += [PHASE_O / 'configs/a8w4_expert_task0.yaml']
     meta = {'status': 'running', 'versions': versions, 'snapshot_revision': snapshot.name,
             'calibration': 'validated Phase L reuse' if reuse else 'fresh, matched 8 demonstrations',
             'source_commit': subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip(),
@@ -213,7 +229,10 @@ def run(args, experiment, protocol):
         wrapper.set_mode('quant_forward')
         require(all(m.mode == 'quant_forward' for m in modules), 'Wrong runtime mode')
         model.reset()
-        if capture_inputs:
+        if block_profile:
+            profile = BlockProfile(out, args.tolerance_pp)
+            observation = profile.bind(modules)
+        elif capture_inputs:
             from vla_tcs2.hardware.paper.expert_linear_capture import ExpertLinearCapture
             from vla_tcs2.hardware.paper.verify_expert_capture import verify_trace
             from vla_tcs2.hardware.quant_observer import observe_outlier_linear
@@ -234,7 +253,10 @@ def run(args, experiment, protocol):
             result = evaluate(model, cfg, out / 'eval')
         require(result['overall']['n_episodes'] == 1, 'Expected exactly one episode')
         require(audit_scales(modules, scale_dir) == audit, 'Runtime changed scales')
-        if capture_inputs:
+        if block_profile:
+            write(out / 'coverage.json', check_coverage(profile.stats, static_weights=False))
+            profile.finish()
+        elif capture_inputs:
             collector.finish()
             write(out / 'verification.json', verify_trace(out / 'trace'))
         else:
@@ -244,7 +266,9 @@ def run(args, experiment, protocol):
         meta['status'] = 'PASS'
         write(out / 'execution.json', meta)
         write(out / 'completed.json', {'status': 'PASS'})
-        if capture_inputs:
+        if block_profile:
+            print((out / 'summary.md').read_text())
+        elif capture_inputs:
             print(f"Captured {mid} in {out / 'trace/manifest.json'}")
         else:
             print((out / 'bit_groups/summary.md').read_text())
@@ -260,6 +284,9 @@ def main(experiment, protocol, argv=None):
     mode.add_argument('--preflight', action='store_true', help='CPU-only configuration check')
     mode.add_argument('--check-env', action='store_true', help='Check CUDA / model environment only')
     parser.add_argument('--output-dir', type=Path)
+    if protocol == 'block-profile':
+        parser.add_argument('--tolerance-pp', type=float, default=5.0,
+                            help='Allowed across-layer range for each operator/plane, in percentage points')
     if protocol == 'expert-capture':
         parser.add_argument('--layer-index', type=int, choices=range(16),
                             help='Expert gate_proj layer index (default from capture.yaml)')
