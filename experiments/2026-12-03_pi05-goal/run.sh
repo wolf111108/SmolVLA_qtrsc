@@ -9,6 +9,10 @@ python_bin=${PYTHON:-python}
 command=${1:-quick}
 
 case "$command" in
+  phaseq)
+    shift
+    exec "$python_bin" experiments/2026-12-03_pi05-goal/phaseq.py "$@"
+    ;;
   quick|full)
     export PI05_QUICK=0
     stage=eval
@@ -27,5 +31,5 @@ case "$command" in
     ;;
   preflight|prepare|calibrate|smoke|eval) exec "$python_bin" "$runner/run_arm.py" "$@" ;;
   summary) exec "$python_bin" "$runner/summarize.py" ;;
-  *) echo "Usage: $0 {quick|full|preflight|prepare|calibrate|smoke|eval|summary} [--arm ARM] [--bg]" >&2; exit 2 ;;
+  *) echo "Usage: $0 {phaseq|quick|full|preflight|prepare|calibrate|smoke|eval|summary} [--arm ARM] [--bg]" >&2; exit 2 ;;
 esac

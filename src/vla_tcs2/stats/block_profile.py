@@ -92,8 +92,8 @@ def verify_sample(path):
 
 class EpisodeCollector(RTLBitGroupCollector):
     """Count issue opportunities across all observed output-channel tiles."""
-    def __init__(self):
-        super().__init__(pa_values=(8,))
+    def __init__(self, num_steps=10):
+        super().__init__(pa_values=(8,), num_steps=num_steps)
         self.pending_lhs = {}
         self.issue_counts = defaultdict(lambda: [0, 0])
 
@@ -130,10 +130,11 @@ class EpisodeCollector(RTLBitGroupCollector):
 
 
 class BlockProfile:
-    def __init__(self, out, tolerance_pp):
+    def __init__(self, out, tolerance_pp, *, sites=None, num_steps=10):
         self.out = Path(out)
         self.tolerance_pp = tolerance_pp
-        self.stats = EpisodeCollector()
+        self.linear, self.mm = expected_ids() if sites is None else sites
+        self.stats = EpisodeCollector(num_steps=num_steps)
         self.pending = self.out / 'first_chunk'
         self.pending.mkdir()
         self.samples = {}
@@ -142,11 +143,10 @@ class BlockProfile:
     @contextmanager
     def bind(self, modules):
         from vla_tcs2.hardware.quant_observer import bind_module_observer
-        linear, _ = expected_ids()
         with ExitStack() as stack:
             stack.enter_context(observe_modules(modules, self.stats))
             for layer in modules:
-                attribute = ('_outlier_linear_observer' if layer.module_id in linear
+                attribute = ('_outlier_linear_observer' if layer.module_id in self.linear
                              else '_outlier_matmul_observer')
                 stack.enter_context(bind_module_observer(layer, attribute, self.capture))
             yield
@@ -188,8 +188,7 @@ class BlockProfile:
         setattr(layer, '_outlier_linear_observer' if is_linear else '_outlier_matmul_observer', None)
 
     def finish(self):
-        linear, mm = expected_ids()
-        require(set(self.samples) == set(linear) | set(mm), 'First chunk did not cover every sample site')
+        require(set(self.samples) == set(self.linear) | set(self.mm), 'First chunk did not cover every sample site')
         detail = self.stats.rows()
         pooled = pool(detail)
         comparisons, selection = compare_layers(pooled, self.tolerance_pp)

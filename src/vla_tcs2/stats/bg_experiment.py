@@ -85,6 +85,9 @@ def validate_reuse(previous, cfg):
             {'status': 'PASS', 'stage': 'calibrate', 'arm': 'a8w4_expert'}, 'Incomplete calibration')
     old = yaml.safe_load((done / 'config.yaml').read_text())
     require(prepared['snapshot_revision'] == cfg['model']['revision'], 'Checkpoint revision mismatch')
+    require(old['model']['type'] == cfg['model']['type'], 'Policy type mismatch')
+    require(old['evaluation'].get('rename_map', {}) == cfg['evaluation'].get('rename_map', {}),
+            'Observation mapping mismatch')
     require(old['model']['overrides'] == cfg['model']['overrides'], 'Model override mismatch')
     require(old['calibration'] == cfg['calibration'], 'Calibration protocol mismatch')
     for field in ('vision', 'connector', 'linear', 'qk_matmul', 'pv_matmul', 'method',
@@ -93,8 +96,11 @@ def validate_reuse(previous, cfg):
         require(old['quantization'][field] == cfg['quantization'][field], f'Quantization mismatch: {field}')
     # Check the code that actually generates scales. quant_methods.py only runs
     # in quant_forward; calibration and quantization numerics remain unchanged.
-    for relative in ('calibration.py', 'model_wrapper.py', 'quant_linear.py', 'quant_matmul.py',
-                     'quant/scale_methods.py', 'quant/quant_spec.py', 'quant/utils.py', 'quant/stat_manager.py'):
+    dependencies = ['calibration.py', 'model_wrapper.py', 'quant_linear.py', 'quant_matmul.py',
+                    'quant/scale_methods.py', 'quant/quant_spec.py', 'quant/utils.py', 'quant/stat_manager.py']
+    if cfg['model']['type'] == 'pi05':
+        dependencies.append('pi05.py')
+    for relative in dependencies:
         path = f'src/vla_tcs2/{relative}'
         require(prepared['source_fingerprint'][path] == digest(ROOT / path), f'Calibration source changed: {path}')
     lerobot_files = {path: sha for path, sha in prepared['source_fingerprint'].items()
@@ -106,19 +112,22 @@ def validate_reuse(previous, cfg):
     if not source.is_absolute():
         source = ROOT / source
     entries = json.loads((done / 'scale_audit.json').read_text())
-    require(len(entries) == 864 and len({x['file'] for x in entries}) == 864, 'Expected 864 scales')
+    require(entries and len({x['file'] for x in entries}) == len(entries), 'Missing or duplicate scale audit')
+    if cfg['model']['type'] == 'smolvla':
+        require(len(entries) == 864, 'Expected 864 SmolVLA scales')
+    # audit_scales() checks the copied inventory against every live module before inference.
     for item in entries:
         require(Path(item['file']).name == item['file'], 'Invalid scale filename')
         require(digest(source / item['file']) == item['sha256'], 'Scale audit hash mismatch')
     return source, entries
 
 
-def check_coverage(collector, *, static_weights=True):
-    linear, mm = expected_ids()
+def check_coverage(collector, *, static_weights=True, sites=None, num_steps=10):
+    linear, mm = expected_ids() if sites is None else sites
     expected = set()
     for mid in linear | mm:
         comp = mid.split('.')[0]
-        for step in ([-1] if comp == 'vlm' else range(10)):
+        for step in ([-1] if comp == 'vlm' else range(num_steps)):
             for role in (['activation'] if mid in linear else ['A', 'B']):
                 expected.add((mid, 'prefill' if comp == 'vlm' else 'denoise', step, role))
     observed = {(key[1], key[2], key[3], key[5]) for key in collector.observed_calls}
@@ -128,7 +137,7 @@ def check_coverage(collector, *, static_weights=True):
             'shapes': [{'module_id': k[1], 'phase': k[2], 'flow_step': k[3], 'role': k[5],
                         'shapes': sorted(v)} for k, v in sorted(collector.shapes.items())]}
     if static_weights and isinstance(collector, RTLBitGroupCollector):
-        require(set(collector.weight_manifest) == set(linear), 'Static weight coverage must be exactly 224 Linear sites')
+        require(set(collector.weight_manifest) == set(linear), f'Static weight coverage must be exactly {len(linear)} Linear sites')
         report['static_weight_sites'] = len(collector.weight_manifest)
         report['pa_pw_pairs'] = [list(x) for x in PA_PW_PAIRS]
     return report
@@ -136,11 +145,20 @@ def check_coverage(collector, *, static_weights=True):
 
 def run(args, experiment, protocol):
     capture_inputs = protocol == 'expert-capture'
-    block_profile = protocol == 'block-profile'
+    pi05 = protocol == 'pi05-block-profile'
+    block_profile = pi05 or protocol == 'block-profile'
+    previous = ROOT / 'outputs/2026-11-09_phaseL_int8-goal'
     if block_profile:
         from vla_tcs2.stats.block_profile import BlockProfile
         cfg = load_config(PHASE_O, 'rtl')
         cfg['output_dir'] = f'outputs/{experiment.name}'
+        if pi05:
+            cfg['model'] = yaml.safe_load((experiment / 'pi05.yaml').read_text())['model']
+            require(cfg['model']['type'] == 'pi05', 'Expected a π₀.₅ checkpoint')
+            cfg['evaluation']['rename_map'] = {}
+            run_root = Path(os.environ.get('PI05_RUN_DIR') or ROOT / cfg['output_dir'])
+            cfg['output_dir'] = str(run_root / 'phaseq')
+            previous = run_root / 'full'
         cfg['bit_group_probe'] = {'encoding': 'rtl_bipolar_lsb_compensated', 'p': 8,
                                   'group_bits': 2, 'tolerance_pp': args.tolerance_pp,
                                   'sample_chunk': 0, 'expert_sample_step': 0}
@@ -156,7 +174,7 @@ def run(args, experiment, protocol):
             return
         print(f'PASS: {protocol} BG protocol, A8W8O8/A8W4O8, QK/PV INT8, Goal task 0 x 1 episode')
         if block_profile:
-            print(f'P8/C256, BG2 x 4 planes, 16 blocks x 9 GEMMs per component; threshold {args.tolerance_pp:g} pp')
+            print(f'P8/C256, BG2 x 4 planes, {cfg["model"]["type"]}, 9 GEMMs per block; threshold {args.tolerance_pp:g} pp')
         if protocol == 'rtl':
             print('pa/pw: ' + ', '.join(f'{a}/{w}' for a, w in PA_PW_PAIRS))
         return
@@ -172,10 +190,15 @@ def run(args, experiment, protocol):
     from vla_tcs2.calibration import calibrate
     from vla_tcs2.eval import evaluate
 
-    previous = args.reuse_from or ROOT / 'outputs/2026-11-09_phaseL_int8-goal'
+    previous = args.reuse_from or previous
     reuse = None
     if not args.fresh_calibration and (args.reuse_from or (previous / 'calibrate/a8w4_expert/completed.json').exists()):
-        reuse = validate_reuse(previous, cfg)
+        try:
+            reuse = validate_reuse(previous, cfg)
+        except (ValueError, KeyError, OSError) as exc:
+            if args.reuse_from or not pi05:
+                raise
+            print(f'Full calibration could not be reused ({exc}); starting fresh calibration.')
     out = (args.output_dir or ROOT / cfg['output_dir']).resolve()
     require(not out.exists(), f'Output exists; choose --output-dir for a new run: {out}')
     snapshot = Path(snapshot_download(repo_id=cfg['model']['path'], revision=cfg['model']['revision'])).resolve()
@@ -196,10 +219,12 @@ def run(args, experiment, protocol):
                     + sorted((ROOT / 'lerobot_current/src').rglob('*.py')))
     if capture_inputs:
         source_files += [experiment / 'configs/capture.yaml', PHASE_O / 'configs/a8w4_expert_task0.yaml']
+    if pi05:
+        source_files += [experiment / 'pi05.yaml', experiment / 'run.sh', experiment / 'phaseq.py']
     if block_profile:
         source_files += [PHASE_O / 'configs/a8w4_expert_task0.yaml']
     meta = {'status': 'running', 'versions': versions, 'snapshot_revision': snapshot.name,
-            'calibration': 'validated Phase L reuse' if reuse else 'fresh, matched 8 demonstrations',
+            'calibration': f'validated reuse from {previous}' if reuse else 'fresh, matched 8 demonstrations',
             'source_commit': subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip(),
             'source_hashes': {str(p.relative_to(ROOT)): digest(p) for p in source_files if p.is_file()},
             'config_sha256': digest(out / 'config.yaml'), 'probe_protocol': protocol,
@@ -210,8 +235,16 @@ def run(args, experiment, protocol):
         wrapper = ModelWrapper(cfg)
         model = wrapper.build(mode='raw').eval()
         modules = [m for m in model.modules() if isinstance(m, (QuantizedLinear, QuantizedMatMul))]
-        linear, mm = expected_ids()
-        require(len(modules) == 288 and {m.module_id for m in modules} == set(linear) | set(mm), 'Wrong model coverage')
+        sites = expected_ids()
+        steps = cfg['model']['overrides'].get('num_steps', 10)
+        if pi05:
+            backbone = model.model.paligemma_with_expert
+            depths = len(backbone.paligemma.model.language_model.layers), len(backbone.gemma_expert.model.layers)
+            sites = expected_ids(*depths)
+            steps = model.config.num_inference_steps
+            meta.update(vlm_layers=depths[0], expert_layers=depths[1], denoising_steps=steps)
+        linear, mm = sites
+        require(len(modules) == len(linear) + len(mm) and {m.module_id for m in modules} == set(linear) | set(mm), 'Wrong model coverage')
         for m in modules:
             expected_w = 'int4' if m.module_id.startswith('expert.') else 'int8'
             actual = ((m.a_spec.name(), m.w_spec.name(), m.o_spec.name()) if isinstance(m, QuantizedLinear)
@@ -230,7 +263,7 @@ def run(args, experiment, protocol):
         require(all(m.mode == 'quant_forward' for m in modules), 'Wrong runtime mode')
         model.reset()
         if block_profile:
-            profile = BlockProfile(out, args.tolerance_pp)
+            profile = BlockProfile(out, args.tolerance_pp, sites=sites, num_steps=steps)
             observation = profile.bind(modules)
         elif capture_inputs:
             from vla_tcs2.hardware.paper.expert_linear_capture import ExpertLinearCapture
@@ -254,7 +287,7 @@ def run(args, experiment, protocol):
         require(result['overall']['n_episodes'] == 1, 'Expected exactly one episode')
         require(audit_scales(modules, scale_dir) == audit, 'Runtime changed scales')
         if block_profile:
-            write(out / 'coverage.json', check_coverage(profile.stats, static_weights=False))
+            write(out / 'coverage.json', check_coverage(profile.stats, static_weights=False, sites=sites, num_steps=steps))
             profile.finish()
         elif capture_inputs:
             collector.finish()
@@ -284,7 +317,7 @@ def main(experiment, protocol, argv=None):
     mode.add_argument('--preflight', action='store_true', help='CPU-only configuration check')
     mode.add_argument('--check-env', action='store_true', help='Check CUDA / model environment only')
     parser.add_argument('--output-dir', type=Path)
-    if protocol == 'block-profile':
+    if protocol in ('block-profile', 'pi05-block-profile'):
         parser.add_argument('--tolerance-pp', type=float, default=5.0,
                             help='Allowed across-layer range for each operator/plane, in percentage points')
     if protocol == 'expert-capture':

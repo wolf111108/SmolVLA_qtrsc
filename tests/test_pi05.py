@@ -1,6 +1,8 @@
 """Exercise the pinned LeRobot π₀.₅ policy on CPU with reduced model dimensions."""
 
 import csv
+import json
+from pathlib import Path
 
 import pytest
 import torch
@@ -12,14 +14,14 @@ from vla_tcs2.runtime_context import get_runtime_context
 from vla_tcs2.stats.goal_protocol import audit_scales, expected_ids
 
 
-def tiny_pi05(monkeypatch):
+def tiny_pi05(monkeypatch, depth=2):
     from lerobot.configs import FeatureType, PolicyFeature
     from lerobot.policies.pi05 import PI05Config, PI05Policy, modeling_pi05 as pi
     from lerobot.utils.constants import ACTION, OBS_IMAGES, OBS_STATE
 
     def gemma_size(variant):
         width = 32 if variant == "gemma_2b" else 16
-        return pi.GemmaConfig(width, 2, width * 2, 2, 1, 8)
+        return pi.GemmaConfig(width, depth, width * 2, 2, 1, 8)
 
     original_paligemma = pi.PaliGemmaForConditionalGenerationWithPiGemma
     original_expert = pi.PiGemmaForCausalLM
@@ -129,3 +131,60 @@ def test_pi05_load_requires_complete_checkpoint(monkeypatch, tmp_path):
     save_file(state, weights)
     with pytest.raises(RuntimeError, match="model.action_in_proj.weight"):
         load_pi05(settings)
+
+def test_pi05_phaseq_selects_and_verifies_both_blocks(monkeypatch, tmp_path):
+    """Two action chunks with the production quantizers and a small 18-layer policy."""
+    import huggingface_hub
+    import numpy as np
+    from lerobot.utils.constants import OBS_IMAGES, OBS_LANGUAGE_TOKENS, OBS_LANGUAGE_ATTENTION_MASK
+    from vla_tcs2 import calibration, eval as evaluation
+    from vla_tcs2.stats import bg_experiment
+    from vla_tcs2.stats.block_profile import verify_sample
+
+    monkeypatch.chdir(Path.cwd())  # The experiment entry point runs from the repo root.
+    monkeypatch.setenv("VLA_TENSOR_DUMP_DIR", "")
+    policy = tiny_pi05(monkeypatch, depth=18)
+    policy.config.num_inference_steps = 10
+    policy.config.chunk_size = policy.config.n_action_steps = 10
+    batch = {OBS_IMAGES + ".image": torch.rand(1, 3, 28, 28),
+             OBS_LANGUAGE_TOKENS: torch.tensor([[1, 2, 0]]),
+             OBS_LANGUAGE_ATTENTION_MASK: torch.tensor([[True, True, False]])}
+    monkeypatch.setattr(bg_experiment, "check_environment", lambda: {})
+    monkeypatch.setattr(huggingface_hub, "snapshot_download", lambda repo_id, revision: tmp_path / revision)
+    monkeypatch.setattr(ModelWrapper, "_load_model", lambda self: policy)
+    monkeypatch.setattr(calibration, "prepare_calibration_batches", lambda **kwargs: [batch])
+
+    def evaluate(policy, cfg, dest):
+        assert cfg["evaluation"]["env"]["task_ids"] == [0]
+        assert cfg["evaluation"]["n_episodes"] == 1 and cfg["evaluation"]["seed"] == 1000
+        assert cfg["calibration"]["episodes"] == 8 and cfg["calibration"]["frame_stride"] == 4
+        assert cfg["evaluation"]["rename_map"] == {}
+        for _ in range(2):
+            assert torch.isfinite(policy.predict_action_chunk(batch)).all()
+        return {"overall": {"n_episodes": 1}}
+
+    monkeypatch.setattr(evaluation, "evaluate", evaluate)
+    out = tmp_path / "phaseq"
+    exp = Path(__file__).resolve().parents[1] / "experiments/2026-12-03_pi05-goal"
+    bg_experiment.main(exp, "pi05-block-profile", ["--fresh-calibration", "--output-dir", str(out)])
+    assert json.loads((out / "completed.json").read_text())["status"] == "PASS"
+    coverage = json.loads((out / "coverage.json").read_text())
+    assert coverage["sites"] == 324 and coverage["runtime_role_keys"] == 18 * 11 * 11
+    assert coverage["calls"] == 2 * coverage["runtime_role_keys"]
+    assert any(row["module_id"] == "expert.layers.17.mlp.up_proj" and row["flow_step"] == 9
+               for row in coverage["shapes"])
+    assert len(list(out.rglob("*.npz"))) == 18 and not (out / "first_chunk").exists()
+    selection = json.loads((out / "selection.json").read_text())["components"]
+    for component, choice in selection.items():
+        assert len(choice["ranking"]) == 18 and choice["compared_planes"] == 36
+        directory = out / choice["directory"]
+        manifest = json.loads((directory / "manifest.json").read_text())
+        assert len(manifest["operators"]) == 9
+        for record in manifest["operators"]:
+            assert record["flow_step"] == (-1 if component == "vlm" else 0)
+            with np.load(directory / record["file"], allow_pickle=False) as z:
+                expected_bits = 4 if component == "expert" and record["rhs_kind"] == "linear_weight" else 8
+                assert int(z["rhs_bits"]) == expected_bits
+                np.testing.assert_array_equal(z["a_mk"].astype(np.int64) @ z["b_kn"] + z["bias_i32"],
+                                              z["normal_i32"])
+            assert verify_sample(directory / record["file"]) == record["sample_lhs_skip"]
