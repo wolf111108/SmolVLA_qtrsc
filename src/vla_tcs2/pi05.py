@@ -73,6 +73,41 @@ def pi05_eager_attention(module, query, key, value, attention_mask, scaling, dro
         CURRENT_ATTN_KIND.reset(token)
 
 
+def _fake_quant_cache_tensor(tensor, bits, ratio):
+    """Q/DQ [batch, KV head, prefix token, feature], one scale per head/feature."""
+    from vla_tcs2.quant.scale_methods import get_outlier_mask_1d
+
+    # Each environment has its own range and FP side path.
+    mask = torch.stack([get_outlier_mask_1d(sample, ratio) for sample in tensor])
+    normal = tensor.float().masked_fill(mask, 0)
+    limit = 1 << (bits - 1)
+    scale = normal.abs().amax(dim=-2, keepdim=True).clamp_min(1e-10) / (limit - 0.5)
+    codes = (normal / scale).round().clamp(-limit, limit - 1)
+    return torch.where(mask, tensor, (codes * scale).to(tensor.dtype))
+
+
+def _wrap_prefix_cache(decoder, bits, ratio):
+    """LeRobot calls decoder.forward directly, then clones this cache for each expert step."""
+    if bits not in (4, 8):
+        raise ValueError(f"Unsupported π₀.₅ prefix KV precision: {bits}")
+    original = decoder.forward
+    decoder.quantized_prefix_writes = 0
+
+    def forward(*args, **kwargs):
+        result = original(*args, **kwargs)
+        if kwargs.get("use_cache") and decoder.layers[0].self_attn.q_proj.mode != "raw":
+            layers = result.past_key_values.layers
+            if len(layers) != len(decoder.layers):
+                raise ValueError("Incomplete π₀.₅ prefix KV cache")
+            for layer in layers:
+                layer.keys = _fake_quant_cache_tensor(layer.keys, bits, ratio)
+                layer.values = _fake_quant_cache_tensor(layer.values, bits, ratio)
+            decoder.quantized_prefix_writes += 1
+        return result
+
+    decoder.forward = forward
+
+
 def wrap_pi05(policy, quant_config, mode, stat_manager):
     from transformers.models.gemma import modeling_gemma
 
@@ -86,6 +121,9 @@ def wrap_pi05(policy, quant_config, mode, stat_manager):
         ("expert", backbone.gemma_expert.model.layers),
     )
     wrap_decoder_linears(groups, quant_config, mode, stat_manager)
+    if "prefix_kv_bits" in quant_config:
+        _wrap_prefix_cache(backbone.paligemma.model.language_model,
+                           quant_config["prefix_kv_bits"], quant_config["outlier_ratio"])
     if not quant_config.get("quantize_matmul", False):
         return
 
@@ -93,13 +131,16 @@ def wrap_pi05(policy, quant_config, mode, stat_manager):
     modeling_gemma.ALL_ATTENTION_FUNCTIONS[backend] = pi05_eager_attention
     granularity = quant_config.get("matmul_scale_granularity", "per_site")
     for component, layers in groups:
+        component_config = dict(quant_config)
+        for name, settings in quant_config.get("matmul_by_component", {}).get(component, {}).items():
+            component_config[name] = {**quant_config[name], **settings}
         for index, layer in enumerate(layers):
             attn = layer.self_attn
             if not isinstance(attn, modeling_gemma.GemmaAttention):
                 raise TypeError(f"Unsupported {component} attention class: {type(attn).__name__}")
             for op in ("qk", "pv"):
                 name = f"{op}_matmul"
-                module = create_quantized_matmul(name, index, quant_config, mode)
+                module = create_quantized_matmul(name, index, component_config, mode)
                 module.set_layer_info(name, index, f"{component}.layer.{index}.{op}")
                 group = resolve_matmul_scale_group(component, index, op, granularity)
                 module.set_scale_group(*group)

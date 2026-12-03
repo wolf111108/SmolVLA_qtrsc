@@ -160,7 +160,8 @@ class RTLBitGroupCollector:
     QK/PV B are runtime activations, never static parameters. Weight-side BG
     skipping and BG4 are analytical extensions, not implemented chipds speedups.
     """
-    def __init__(self, pa_values=PA_VALUES, num_steps=10):
+    def __init__(self, pa_values=PA_VALUES, num_steps=10, expert_activation_bits=8):
+        self.expert_activation_bits = expert_activation_bits
         self.num_steps = num_steps
         self.pa_values = tuple(pa_values)
         self.counts = defaultdict(lambda: dict.fromkeys(COUNTERS, 0))
@@ -182,8 +183,9 @@ class RTLBitGroupCollector:
         if comp not in ('vlm', 'expert') or role not in ('activation', 'A', 'B'):
             raise ValueError(f'Unexpected activation site: {mid}/{role}')
         spec = layer.a_spec if role == 'activation' else getattr(layer, f'{role}_spec')
-        if spec.name() != 'int8':
-            raise ValueError(f'Expected INT8 activation: {mid}/{role}')
+        bits = self.expert_activation_bits if comp == 'expert' else 8
+        if spec.name() != f'int{bits}':
+            raise ValueError(f'Expected INT{bits} activation: {mid}/{role}')
         ctx = get_runtime_context()
         phase, step = ctx['phase'], ctx['flow_step']
         if (comp == 'vlm' and (phase, step) != ('prefill', -1)) or (
@@ -193,7 +195,7 @@ class RTLBitGroupCollector:
         mask = protected.detach().to(device='cpu').numpy()
         axis = -1 if role == 'B' and mid.endswith('.qk') else -2
         key = (comp, mid, phase, step, ctx['attention_kind'], role)
-        rows = count_rtl_bit_groups(array, mask, self.pa_values, lane_axis=axis)
+        rows = count_rtl_bit_groups(array, mask, self.pa_values, source_bits=bits, lane_axis=axis)
         self._add(key, rows)
         self.observed_calls[key] += 1
         self.shapes[key].add(tuple(code.shape))

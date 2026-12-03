@@ -364,10 +364,10 @@ def quant_forward_with_outlier(layer, x, stat_collector=None) -> torch.Tensor:
     M_q = torch.tensor(layer.o_interval)
     M_q = layer.round(M_q * (2 ** 16))
 
-    M_aw = torch.tensor(layer.a_interval * layer.w_interval)
+    M_aw = torch.as_tensor(layer.a_interval * layer.w_interval)
     M_aw = layer.round(M_aw * 2 ** 48)
 
-    M_fa_qb = torch.tensor(layer.w_interval)
+    M_fa_qb = torch.as_tensor(layer.w_interval)
     M_fa_qb = layer.round(M_fa_qb * 2 ** 24)
 
     M_qa_fb = torch.tensor(layer.a_interval)
@@ -385,7 +385,7 @@ def quant_forward_with_outlier(layer, x, stat_collector=None) -> torch.Tensor:
     del x_channel_mask
     w_sim = quant_awo(
         w_normal_fp,
-        layer.w_interval,
+        layer.weight_scale_for_rows(),
         layer.w_spec,
         out_dtype=torch.float32,
         chunk_size=1_048_576,
@@ -1222,6 +1222,7 @@ def _is_power_of_two_scalar(value) -> bool:
 QUANT_METHODS: dict[str, Callable] = {
     "per_tensor": quant_forward_per_tensor,
     "outlier": quant_forward_with_outlier,
+    "outlier_channel": quant_forward_with_outlier,
     "pot_fp8_outlier":
         quant_forward_pot_fp8_outlier,
     "pot_ao_outlier":

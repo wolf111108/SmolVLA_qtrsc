@@ -18,9 +18,7 @@ Available methods:
   - "per_tensor"      : global absmax scale (classic per-tensor symmetric)
   - "outlier"         : per-tensor over the *normal* part only; outlier
                         channels (ranked by absmax) excluded from absmax
-  - "per_channel"     : (reserved) per-output-channel weight scale —
-                        returns tensor scales, needs tensor-aware
-                        quant_awo (already supported) — placeholder.
+  - "outlier_channel" : one weight scale per output row, scalar activation/output scales.
 
 MatMul variants (attention QK^T / PV) live in the same registry with a
 "matmul_" prefix and take the two operands (A, B) instead of (x, weight):
@@ -29,6 +27,7 @@ MatMul variants (attention QK^T / PV) live in the same registry with a
 
 from __future__ import annotations
 
+from functools import partial
 from typing import Callable, Optional, Tuple
 
 import math
@@ -125,18 +124,21 @@ def scales_with_outlier(
     w_spec: QuantSpec,
     o_spec: QuantSpec,
     outlier_ratio: float = 0.01,
+    per_output_channel: bool = False,
     **kwargs,
-) -> Tuple[Optional[float], Optional[float], Optional[float]]:
+):
     """
-    Per-tensor scale over the *normal* part only (outlier channels/elements
+    Scale over the *normal* part only (outlier channels/elements
     excluded from the absmax, they keep FP at quantization time).
 
     - x: outlier channels (absmax-ranked along hidden dim) excluded.
     - weight: same channel mask OR'ed with element-level outlier mask.
     - out: outlier channels excluded via index_select.
     """
+    weight_scale = safe_scale_per_output_channel if per_output_channel else safe_scale_from_tensor
     if outlier_ratio <= 0.0:
-        return scales_per_tensor(x, weight, out, a_spec, w_spec, o_spec)
+        return (safe_scale_from_tensor(x, a_spec), weight_scale(weight.float(), w_spec),
+                safe_scale_from_tensor(out, o_spec))
 
     channel_mask = get_outlier_mask_channel(x, outlier_ratio)
 
@@ -155,7 +157,7 @@ def scales_with_outlier(
     a = safe_scale_from_tensor(x_normal, a_spec)
     if a == 0:
         a = None
-    w = safe_scale_from_tensor(w_normal, w_spec)
+    w = weight_scale(w_normal, w_spec)
 
     del x_normal, w_normal
 
@@ -600,6 +602,7 @@ def matmul_scales_pot_fp8_per_tensor(
 SCALE_METHODS: dict[str, Callable] = {
     "per_tensor": scales_per_tensor,
     "outlier": scales_with_outlier,
+    "outlier_channel": partial(scales_with_outlier, per_output_channel=True),
     "pot_fp8_outlier": scales_with_pot_fp8_outlier,
     "pot_ao_outlier": scales_with_pot_ao_outlier,
     "pot_ao_outlier_channel": scales_with_pot_ao_outlier_channel,

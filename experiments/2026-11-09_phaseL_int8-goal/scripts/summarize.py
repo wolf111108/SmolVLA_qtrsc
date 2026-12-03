@@ -4,7 +4,7 @@ import json
 
 import yaml
 
-from common import (ARMS, QUANT_ARMS, OUT, QUICK, digest, expected_ids, require,
+from common import (ARMS, QUANT_ARMS, KV_MATRIX, OUT, QUICK, activation_bits, digest, expected_ids, require,
                     weight_bits, write)
 
 
@@ -69,16 +69,28 @@ def check_quant(path, episodes, arm):
     metadata = json.loads(execution.read_text()) if execution.exists() else {}
     depths, steps = metadata.get('decoder_depths'), metadata.get('denoising_steps', 10)
     linear, mm = expected_ids(depths)
+    if arm in KV_MATRIX:
+        require(metadata.get('prefix_kv_bits') == KV_MATRIX[arm][0]
+                and metadata.get('quantized_prefixes', 0) > 0, 'Wrong or unused prefix KV cache')
     sp = path / 'sparsity'
     manifest = read(sp / 'quantization_manifest.csv')
     require(len(manifest) == len(linear) + len(mm) and {r['module_id'] for r in manifest} == set(linear) | set(mm), 'Wrong manifest sites')
     for r in manifest:
         comp, mid = r['component'], r['module_id']
-        require(comp == mid.split('.')[0] and r['a_or_A_kind'] == r['o_or_O_kind'] == 'int8'
-                and r['method'] == 'outlier', 'Wrong manifest precision/method')
+        a_bits = activation_bits(arm, comp)
+        method = 'outlier_channel' if arm in KV_MATRIX and mid in linear else 'outlier'
+        require(comp == mid.split('.')[0] and r['a_or_A_kind'] == f'int{a_bits}'
+                and r['o_or_O_kind'] == 'int8' and r['method'] == method, 'Wrong manifest precision/method')
+        if arm in KV_MATRIX:
+            require(float(r['outlier_ratio']) == 0.001 and (mid not in linear
+                    or r['weight_quant_granularity'] == 'per_output_channel'), 'Wrong protection/scale')
         require(r['op_type'] == ('linear' if mid in linear else 'matmul'), 'Wrong operator type')
-        require(r['w_or_B_kind'] == (f'int{weight_bits(arm, comp)}' if mid in linear else 'int8'), 'Wrong W/B precision')
+        require(r['w_or_B_kind'] == (f'int{weight_bits(arm, comp)}' if mid in linear else f'int{a_bits}'), 'Wrong W/B precision')
     rows = read(sp / 'module_sparsity.csv')
+    if arm in KV_MATRIX:
+        prefill_calls = [int(r['calls']) for r in rows if r['module_id'] == 'vlm.layers.0.self_attn.q_proj'
+                         and r['tensor_role'] == 'activation']
+        require(prefill_calls == [metadata['quantized_prefixes']], 'Prefix KV write count differs from prefill count')
     actual = {(r['module_id'], r['phase'], int(r['flow_step']), r['tensor_role']) for r in rows}
     require(actual == expected_runtime_keys(depths, steps) and len(rows) == len(actual), 'Incomplete/duplicate runtime coverage')
     sidepath = read(sp / 'outlier_sidepath.csv')
@@ -92,8 +104,9 @@ def check_quant(path, episodes, arm):
         require(partition is not None, 'Missing outlier partition')
         require(int(partition['calls']) == int(r['calls']) and int(partition['total_elements']) == total
                 and int(partition['protected_elements']) == protected, 'Outlier partition counts mismatch')
-        require(int(r['total_bits_native']) == 8 * int(r['total_elements_native']), 'Runtime must use 8-bit codes')
-        require(int(r['sparse_bits_native']) == int(r['sparse_bits_reported']) - 8 * protected, 'Wrong native sparse numerator')
+        bits = 8 if r['tensor_role'] in ('output', 'O') else activation_bits(arm, r['component'])
+        require(int(r['total_bits_native']) == bits * int(r['total_elements_native']), 'Wrong runtime bit width')
+        require(int(r['sparse_bits_native']) == int(r['sparse_bits_reported']) - bits * protected, 'Wrong native sparse numerator')
     # Validate output counters too, but exclude output/O from all primary activation metrics.
     aggregate(rows, True)
     weights = read(sp / 'weight_sparsity_static.csv')
@@ -169,7 +182,7 @@ def summarize():
             for metric in ('activation', 'linear_input', 'qk_inputs', 'pv_inputs', 'static_weight'):
                 values = report['groups'][comp][metric] if report['groups'] else {}
                 sparsity.append({'arm': arm, 'component': comp, 'metric': metric,
-                    'bitwidth': weight_bits(arm, comp) if metric == 'static_weight' and values else (8 if values else 'N/A'),
+                    'bitwidth': weight_bits(arm, comp) if metric == 'static_weight' and values else (activation_bits(arm, comp) if values else 'N/A'),
                     **{key: values.get(key, 'N/A') for key in ('sparse_bits', 'total_bits', 'bit_sparsity',
                         'zero_elements', 'total_elements', 'element_sparsity', 'protected_elements',
                         'total_elements_reported', 'fp_sidepath_ratio')}})

@@ -274,6 +274,14 @@ class QuantizedLinear(nn.Linear):
         else:
             raise NotImplementedError(f"Mode {self.mode} not implemented")
     
+    def weight_scale_for_rows(self):
+        """Broadcast a calibrated [out_features] vector down the rows of W."""
+        if isinstance(self.w_interval, torch.Tensor) and self.w_interval.ndim == 1:
+            if self.w_interval.shape != (self.out_features,):
+                raise ValueError(f"{self.module_id}: wrong per-output-channel weight scale shape")
+            return self.w_interval[:, None]
+        return self.w_interval
+
     def quant_bias(self, b: torch.Tensor) -> torch.Tensor:
         # Quantize bias tensor.
         biasfp32 = b.to(torch.float32)
@@ -419,6 +427,8 @@ class QuantizedLinear(nn.Linear):
         # Load scales
         with open(w_scale_file, 'rb') as f:
             self.w_interval = pickle.load(f)
+            if isinstance(self.w_interval, torch.Tensor):
+                self.w_interval = self.w_interval.to(self.weight.device)
         
         with open(a_scale_file, 'rb') as f:
             self.a_interval = pickle.load(f)

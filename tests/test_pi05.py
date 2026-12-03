@@ -188,3 +188,109 @@ def test_pi05_phaseq_selects_and_verifies_both_blocks(monkeypatch, tmp_path):
                 np.testing.assert_array_equal(z["a_mk"].astype(np.int64) @ z["b_kn"] + z["bias_i32"],
                                               z["normal_i32"])
             assert verify_sample(directory / record["file"]) == record["sample_lhs_skip"]
+
+
+def test_pi05_kv_matrix_goal_runner(monkeypatch, tmp_path):
+    """Exercise all real PTQ arms and CSV checks; only Goal I/O and weights are fixtures."""
+    from copy import deepcopy
+    import importlib
+    import sys
+
+    import huggingface_hub
+    from lerobot.utils.constants import OBS_IMAGES, OBS_LANGUAGE_ATTENTION_MASK, OBS_LANGUAGE_TOKENS
+    from vla_tcs2 import calibration, eval as evaluation
+
+    root = Path(__file__).resolve().parents[1]
+    runner = root / "experiments/2026-11-09_phaseL_int8-goal/scripts"
+    monkeypatch.syspath_prepend(str(runner))
+    monkeypatch.setenv("VLA_GOAL_POLICY", "pi05")
+    monkeypatch.setenv("PI05_QUICK", "1")
+    monkeypatch.setenv("PI05_KV_MATRIX", "1")
+    monkeypatch.setenv("PI05_RUN_DIR", str(tmp_path))
+    for name in ("common", "run_arm", "summarize"):
+        monkeypatch.delitem(sys.modules, name, raising=False)
+    common = importlib.import_module("common")
+    run_arm = importlib.import_module("run_arm")
+    summarize = importlib.import_module("summarize")
+    template = tiny_pi05(monkeypatch)
+    batch = {OBS_IMAGES + ".image": torch.rand(1, 3, 28, 28),
+             OBS_LANGUAGE_TOKENS: torch.tensor([[1, 2, 0]]),
+             OBS_LANGUAGE_ATTENTION_MASK: torch.tensor([[True, True, False]])}
+    monkeypatch.setattr(ModelWrapper, "_load_model", lambda self: deepcopy(template))
+    monkeypatch.setattr(calibration, "prepare_calibration_batches", lambda **kwargs: [batch])
+    monkeypatch.setattr(huggingface_hub, "snapshot_download", lambda repo_id, revision: tmp_path / revision)
+
+    def evaluate(policy, cfg, dest):
+        assert cfg["evaluation"]["env"]["task_ids"] == [0]
+        assert torch.isfinite(policy.predict_action_chunk(batch)).all()
+        return {"per_task": [{"task_group": "libero_goal", "task_id": 0, "metrics": {"successes": [True]}}],
+                "overall": {"n_episodes": 1, "pc_success": 100}}
+
+    monkeypatch.setattr(evaluation, "evaluate", evaluate)
+    run_arm.prepare()
+    run_arm.run("smoke", "baseline")
+    for arm, kv, a, w in (("kv8_a8w8", 8, 8, 8), ("kv8_a8w4", 8, 8, 4),
+                          ("kv4_a8w4", 4, 8, 4), ("kv4_a4w4", 4, 4, 4)):
+        run_arm.run("calibrate", arm)
+        run_arm.run("smoke", arm, bg=(a == 4))
+        dest = common.OUT / "smoke" / arm
+        execution = json.loads((dest / "execution.json").read_text())
+        assert (execution["prefix_kv_bits"], execution["quantized_prefixes"]) == (kv, 1)
+        if a == 4:
+            bg = summarize.read(dest / "bg_by_step_plane.csv")
+            assert {(row["component"], int(row["source_bits"])) for row in bg} == {("vlm", 8), ("expert", 4)}
+        manifest = summarize.read(dest / "sparsity/quantization_manifest.csv")
+        for row in manifest:
+            assert float(row["outlier_ratio"]) == 0.001
+            expected_a = a if row["component"] == "expert" else 8
+            assert row["a_or_A_kind"] == f"int{expected_a}" and row["o_or_O_kind"] == "int8"
+            if row["op_type"] == "linear":
+                expected_w = w if row["component"] == "expert" else 8
+                assert row["weight_quant_granularity"] == "per_output_channel"
+                assert row["w_or_B_kind"] == f"int{expected_w}"
+            else:
+                assert row["w_or_B_kind"] == f"int{expected_a}"
+    summarize.summarize()
+    assert len(summarize.read(common.OUT / "comparison.csv")) == 5
+
+
+def test_pi05_cache_quantization_protects_outlier_and_uses_each_feature_scale():
+    from vla_tcs2.pi05 import _fake_quant_cache_tensor
+
+    torch.manual_seed(42)
+    x = torch.randn(1, 1, 25, 40)
+    x[..., 0] *= 0.001
+    x[0, 0, 0, 1] = 1000
+    q4 = _fake_quant_cache_tensor(x, 4, .001)
+    q8 = _fake_quant_cache_tensor(x, 8, .001)
+    assert q4[0, 0, 0, 1] == q8[0, 0, 0, 1] == 1000
+    assert (q4[..., 0] != 0).any()
+    assert (x - q8).abs().mean() < (x - q4).abs().mean()
+    assert all(q4[..., i].unique().numel() <= 16 for i in range(2, 40))
+
+
+def test_int_outlier_channel_weight_codes_broadcast_on_output_rows():
+    from vla_tcs2.hardware.quant_observer import observe_outlier_linear
+    from vla_tcs2.quant.quant_methods import get_quant_method
+    from vla_tcs2.quant.scale_methods import get_scale_method
+
+    layer = QuantizedLinear(5, 3, a_bit=4, w_bit=4, o_bit=8, bias=False, outlier_ratio=.001)
+    layer.method = "outlier_channel"
+    weights = torch.tensor([[1., 2., 3., 4., 100.], [.1, .2, .3, .4, .5], [10., 20., 30., 40., 50.]])
+    x = torch.tensor([[[1., 2., 3., 200., 5.], [-1., -2., -3., 0., -5.]]])
+    with torch.no_grad():
+        layer.weight.copy_(weights)
+        layer.a_interval, layer.w_interval, layer.o_interval = get_scale_method(layer.method)(
+            x, weights, x @ weights.T,
+            layer.a_spec, layer.w_spec, layer.o_spec, outlier_ratio=.001)
+        normal = weights.clone()
+        normal[:, 3] = 0  # protected activation channel
+        normal[0, 4] = 0  # protected weight element
+        expected_scales = normal.abs().amax(1) / 7.5
+        torch.testing.assert_close(layer.w_interval, expected_scales)
+        capture = {}
+        with observe_outlier_linear(layer, lambda _, **record: capture.update(record)):
+            output = get_quant_method(layer.method)(layer, x)
+        codes = (normal / expected_scales[:, None]).round().clamp(-8, 7)
+        torch.testing.assert_close(capture["w_code"], codes)
+        assert output.shape == (1, 2, 3) and output.isfinite().all()

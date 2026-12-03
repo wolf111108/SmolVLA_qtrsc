@@ -131,18 +131,16 @@ def create_quantized_linear(
     )
 
     # Intra-weight-tensor scale granularity (G2). ORTHOGONAL to
-    # linear_scale_granularity (site-level sharing). When set to
-    # per_output_channel and the layer method is pot_ao_outlier, the
-    # method is switched to the per-channel implementation
-    # (pot_ao_outlier_channel) which pairs a matching scale/forward.
+    # linear_scale_granularity (site-level sharing). Select the matching
+    # calibration and forward method for row-scaled weights.
     weight_granularity = quant_config.get("weight_quant_granularity", None)
     if weight_granularity == "per_output_channel":
-        if quant_layer.method == "pot_ao_outlier":
-            quant_layer.method = "pot_ao_outlier_channel"
+        if quant_layer.method in {"outlier", "pot_ao_outlier"}:
+            quant_layer.method += "_channel"
         else:
             raise ValueError(
                 "weight_quant_granularity=per_output_channel currently "
-                "supports method=pot_ao_outlier only (got "
+                "supports method=outlier or pot_ao_outlier (got "
                 f"{quant_layer.method!r})"
             )
     elif weight_granularity in (None, "per_tensor"):

@@ -80,7 +80,11 @@ class QuantStatistics:
         o_scale: float,
     ):
         """Collect statistics for linear layer."""
-        self.w_scales.append(w_scale)
+        # Elementwise max is sufficient across frames and denoising steps.
+        if isinstance(w_scale, torch.Tensor) and w_scale.ndim == 1 and self.w_scales:
+            self.w_scales[0] = torch.maximum(self.w_scales[0], w_scale)
+        else:
+            self.w_scales.append(w_scale)
         self.a_scales.append(a_scale)
         self.o_scales.append(o_scale)
         self.sample_count += 1
@@ -1149,7 +1153,7 @@ class QuantStatManager:
                     continue
                 w_code = quant_awo(
                     module.weight,
-                    module.w_interval,
+                    module.weight_scale_for_rows(),
                     module.w_spec,
                     out_dtype=torch.float32,
                     chunk_size=self.sparse_stat_chunk_size,
@@ -2656,7 +2660,7 @@ class QuantStatManager:
                     module.w_spec.name() if module.w_spec else "",
                     module.o_spec.name() if module.o_spec else "",
                     "per_output_channel"
-                    if method == "pot_ao_outlier_channel" else "per_tensor",
+                    if method in {"outlier_channel", "pot_ao_outlier_channel"} else "per_tensor",
                     getattr(module, "outlier_ratio", 0.0),
                     getattr(module, "in_features", None),
                     getattr(module, "out_features", None),
@@ -2978,7 +2982,7 @@ class QuantStatManager:
                 filepath = os.path.join(self.scale_dir, filename)
 
                 with open(filepath, 'wb') as f:
-                    pickle.dump(scale_value, f)
+                    pickle.dump(scale_value.cpu() if isinstance(scale_value, torch.Tensor) else scale_value, f)
 
                 # Per-channel scales are [N_out] tensors (G2-B); print a
                 # compact summary instead of a scalar format string.
