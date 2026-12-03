@@ -54,3 +54,19 @@ quick 和 full 使用独立 scale 和输出目录。默认根目录为 `outputs/
 统计使用完整轨迹。张量来自**首个 action chunk** 的同一次前向，语言主干取 prefill，Expert 取去噪步 0，attention 取 batch 0 / head 0。程序会先暂存各层首块张量，完成选层后保留 18 份 NPZ 并清理临时文件。
 
 每份 NPZ 包含普通整数路径的 `a_mk`、`b_kn`、`rhs_bits`、`bias_i32` 和 `normal_i32`，逐元素核验 `A @ B + bias`。Linear 的 RHS 来自实际权重码，QK/PV 的 RHS 分别来自本次调用的 K 转置和 V。单 episode 的成功标志见 `eval/eval_info.json`。
+
+## 状态与文档
+
+| 模式 | 状态 |
+|---|---|
+| phaseq | 已完成：1 个 Goal episode 成功率 1/1；VLM 可省 digit 45.42%、Expert 55.08% |
+| quick | 未运行 |
+| full | 未运行 |
+
+结论与逐算子明细见 [docs/results.md](docs/results.md)；运行过程、环境异常与处理方式见 [docs/logs.md](docs/logs.md)。
+
+## 运行前置
+
+- `google/paligemma-3b-pt-224` 是 gated 仓库。π₀.₅ 的预处理器按名称引用该 tokenizer，需提供 `HF_TOKEN` 或预置本地缓存。
+- LIBERO 数据集需以 `HF_LEROBOT_HOME/<repo_id>` 的形式可见，仅存在于 `hub/` 下不会被 `LeRobotDatasetMetadata` 找到。
+- 网络受限时用 `HF_HUB_OFFLINE=1`。检查点下载建议 `HF_HUB_DISABLE_XET=1` 配合 `hf_transfer` 分块并行——单流会被限速到约 280 KB/s。
