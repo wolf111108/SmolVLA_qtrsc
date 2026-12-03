@@ -2546,8 +2546,8 @@ class QuantStatManager:
                     # across calls without truncating variable sequence lengths.
                     width = N if role == "output" else K
                     if calls > 0 and width:
-                        rows, remainder = divmod(elems, calls * width)
-                        M = rows if remainder == 0 else elems / (calls * width)
+                        mean_tokens, remainder = divmod(elems, calls * width)
+                        M = mean_tokens if remainder == 0 else elems / (calls * width)
                         macs = M * K * N
                     else:
                         M = None
