@@ -24,14 +24,14 @@ from __future__ import annotations
 from contextvars import ContextVar
 from fnmatch import fnmatch
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from lerobot.policies.smolvla.configuration_smolvla import SmolVLAConfig
-from lerobot.policies.smolvla.modeling_smolvla import SmolVLAPolicy
+if TYPE_CHECKING:
+    from lerobot.policies.smolvla.modeling_smolvla import SmolVLAPolicy
 
 from vla_tcs2.quant_linear import QuantizedLinear
 from vla_tcs2.quant_matmul import QuantizedMatMul
@@ -625,6 +625,34 @@ def _should_wrap(
     return included and not excluded
 
 
+def wrap_decoder_linears(groups, quant_config, mode, stat_manager):
+    """Wrap the attention and gated-MLP projections of named decoder stacks."""
+    granularity = str(quant_config.get("linear_scale_granularity", "per_site")).lower()
+    if (quant_config.get("linear") or {}).get("overrides") and granularity != "per_site":
+        raise ValueError("linear overrides require linear_scale_granularity=per_site")
+
+    replaced = 0
+    for component, layers in groups:
+        for index, layer in enumerate(layers):
+            for group, names in (("self_attn", SMOLVLA_ATTN_LINEAR_NAMES), ("mlp", SMOLVLA_MLP_LINEAR_NAMES)):
+                parent = getattr(layer, group, None)
+                for name in names:
+                    original = getattr(parent, name, None)
+                    mid = f"{component}.layers.{index}.{group}.{name}"
+                    if not isinstance(original, nn.Linear) or not _should_wrap(mid, quant_config):
+                        continue
+                    module = create_quantized_linear(original, name, index, quant_config, mode, module_id=mid)
+                    module.set_layer_info(name, index, module_id=mid)
+                    scale_group = resolve_linear_scale_group(component, index, name, granularity)
+                    module.set_scale_group(*scale_group)
+                    module._stat_manager = stat_manager
+                    setattr(parent, name, module)
+                    replaced += 1
+                    if stat_manager is not None:
+                        stat_manager.register_layer(*scale_group)
+    return replaced
+
+
 def _wrap_smolvla_linear_layers(
     model: SmolVLAPolicy,
     quant_config: dict[str, Any],
@@ -644,86 +672,10 @@ def _wrap_smolvla_linear_layers(
 
     Selection honors quantization.linear.include/exclude globs.
     """
-    replaced = 0
-    model_obj = model.model  # VLAFlowMatching
-
-    granularity = str(
-        quant_config.get("linear_scale_granularity", "per_site")
-    ).lower()
-
-    # Component/module-aware overrides change per-module precision, which
-    # must never share calibration scales with a differently-quantized
-    # module. v1 forces per_site (manual §4.4).
-    overrides = (
-        (quant_config.get("linear", {}) or {}).get("overrides", []) or []
-    )
-    if overrides and granularity != "per_site":
-        raise ValueError(
-            "component/module-aware linear overrides currently require "
-            "linear_scale_granularity=per_site to prevent mixed-precision "
-            "modules from sharing calibration scales."
-        )
-
-    # SmolVLMWithExpertModel lives under .vlm_with_expert
-    vlm_expert = model_obj.vlm_with_expert
-    text_model = vlm_expert.get_vlm_model().text_model
-
-    def wrap_layer_group(group, component, layer_idx):
-        nonlocal replaced
-        attn = group.self_attn
-        mlp = getattr(group, "mlp", None)
-
-        for name in SMOLVLA_ATTN_LINEAR_NAMES:
-            mod = getattr(attn, name, None)
-            if mod is None or not isinstance(mod, nn.Linear):
-                continue
-            module_id = f"{component}.layers.{layer_idx}.self_attn.{name}"
-            if not _should_wrap(module_id, quant_config):
-                continue
-            ql = create_quantized_linear(
-                mod, name, layer_idx, quant_config, mode, module_id=module_id
-            )
-            ql._stat_manager = stat_manager
-            ql.set_layer_info(name, layer_idx, module_id=module_id)
-            sg_name, sg_idx = resolve_linear_scale_group(
-                component, layer_idx, name, granularity
-            )
-            ql.set_scale_group(sg_name, sg_idx)
-            setattr(attn, name, ql)
-            replaced += 1
-            if stat_manager is not None:
-                stat_manager.register_layer(sg_name, sg_idx)
-
-        if mlp is not None:
-            for name in SMOLVLA_MLP_LINEAR_NAMES:
-                mod = getattr(mlp, name, None)
-                if mod is None or not isinstance(mod, nn.Linear):
-                    continue
-                module_id = f"{component}.layers.{layer_idx}.mlp.{name}"
-                if not _should_wrap(module_id, quant_config):
-                    continue
-                ql = create_quantized_linear(
-                    mod, name, layer_idx, quant_config, mode, module_id=module_id
-                )
-                ql._stat_manager = stat_manager
-                ql.set_layer_info(name, layer_idx, module_id=module_id)
-                sg_name, sg_idx = resolve_linear_scale_group(
-                    component, layer_idx, name, granularity
-                )
-                ql.set_scale_group(sg_name, sg_idx)
-                setattr(mlp, name, ql)
-                replaced += 1
-                if stat_manager is not None:
-                    stat_manager.register_layer(sg_name, sg_idx)
-
-    # VLM text layers
-    for i, layer in enumerate(text_model.layers):
-        wrap_layer_group(layer, "vlm", i)
-
-    # LM expert layers
-    expert = vlm_expert.lm_expert
-    for i, layer in enumerate(expert.layers):
-        wrap_layer_group(layer, "expert", i)
+    vlm_expert = model.model.vlm_with_expert
+    groups = (("vlm", vlm_expert.get_vlm_model().text_model.layers),
+              ("expert", vlm_expert.lm_expert.layers))
+    replaced = wrap_decoder_linears(groups, quant_config, mode, stat_manager)
 
     # Action head / misc Linear (exclude vlm + lm_expert subtrees)
     for name, mod in list(vlm_expert.named_modules()):
@@ -1156,7 +1108,7 @@ def _inject_smolvla_quantized_matmul(
 _generation_counter = [0]
 
 
-def install_runtime_hooks(model: SmolVLAPolicy) -> bool:
+def install_runtime_hooks(model: nn.Module) -> bool:
     """
     Monkey-patch VLAFlowMatching.sample_actions / denoise_step so the
     runtime context (phase, flow_step, generation_id) is tagged
@@ -1253,7 +1205,7 @@ class ModelWrapper:
         self.config = config
         self.model_cfg = config.get("model", {})
         self.quant_cfg = config.get("quantization", {})
-        self.model: SmolVLAPolicy | None = None
+        self.model: nn.Module | None = None
         self.stat_manager: QuantStatManager | None = None
 
     # -------------------------------------------------------------------------
@@ -1264,7 +1216,7 @@ class ModelWrapper:
         """
         Load the pretrained policy and wrap it with quantized modules.
 
-        Returns the wrapped SmolVLAPolicy.
+        Returns the loaded policy with the configured instrumentation.
         """
         self.model = self._load_model()
 
@@ -1277,7 +1229,11 @@ class ModelWrapper:
             scale_dir = self.quant_cfg.get("scale_dir", "scales/default")
             self.stat_manager = QuantStatManager(scale_dir)
 
-            self._wrap_smolvla()
+            if self.model_cfg.get("type", "smolvla").lower() == "pi05":
+                from vla_tcs2.pi05 import wrap_pi05
+                wrap_pi05(self.model, self.quant_cfg, mode, self.stat_manager)
+            else:
+                self._wrap_smolvla()
 
             switch_quantization_mode_all(self.model, mode)
 
@@ -1299,9 +1255,15 @@ class ModelWrapper:
         model_type = str(self.model_cfg.get("type", "smolvla")).lower()
         if model_type == "smolvla":
             return self._load_smolvla()
+        if model_type == "pi05":
+            from vla_tcs2.pi05 import load_pi05
+            return load_pi05(self.model_cfg)
         raise NotImplementedError(f"Unsupported model type: {model_type}")
 
     def _load_smolvla(self) -> SmolVLAPolicy:
+        from lerobot.policies.smolvla.configuration_smolvla import SmolVLAConfig
+        from lerobot.policies.smolvla.modeling_smolvla import SmolVLAPolicy
+
         model_path = self.model_cfg.get("path")
         if not model_path:
             raise ValueError("Missing config entry: model.path")

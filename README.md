@@ -373,6 +373,7 @@ bash experiments/new_experiment.sh 2026-09-27 phaseL my-topic
 | [`2026-11-10_phaseN_bg-p-sweep`](experiments/2026-11-10_phaseN_bg-p-sweep/docs/experiment_setup.md) | 原码幅值 2-bit BG，p=2…128，VLM A8W8O8 + Expert A8W4O8，Goal task 0 × 1 episode | CPU 验证完成 / pending GPU run |
 | [`2026-11-24_phaseP_expert-gate-inputs`](experiments/2026-11-24_phaseP_expert-gate-inputs/README.md) | 从 Goal task 0 的首个 action chunk 抓取 Expert gate_proj 十个去噪步的真实 A8/W4 输入与整数参考输出 | 待 GPU rollout |
 | [`2026-12-01_phaseQ_block-bg`](experiments/2026-12-01_phaseQ_block-bg/docs/results.md) | 单 episode 逐层逐平面 BG 稀疏度：Expert 可省 44.13% digit 发射（`pv` 占 35.7%）、跨层稳定性判定与 18 组 chipds GEMM 采样 | done（采样完成；RTL 回放待执行） |
+| [`2026-12-03_pi05-goal`](experiments/2026-12-03_pi05-goal/README.md) | π₀.₅ 的 Goal 浮点、全 W8 与 Expert W4 对照，含 QK/PV 和逐层 P8/BG2 统计 | 已完成 CPU 功能验证，正式成功率待实测 |
 
 ### 6.1 硬件建模（Phase J）
 

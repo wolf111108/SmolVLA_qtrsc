@@ -2542,9 +2542,13 @@ class QuantStatManager:
                 bit_sparsity = entry.get("sparse_bit_rate", 0.0)
 
                 if is_linear:
-                    if calls > 0 and K:
-                        M = elems // (calls * K)
-                        macs = M * K * (N or 0)
+                    # Linear inputs have K channels; outputs have N. Average
+                    # across calls without truncating variable sequence lengths.
+                    width = N if role == "output" else K
+                    if calls > 0 and width:
+                        rows, remainder = divmod(elems, calls * width)
+                        M = rows if remainder == 0 else elems / (calls * width)
+                        macs = M * K * N
                     else:
                         M = None
                         macs = None
@@ -2570,7 +2574,7 @@ class QuantStatManager:
                     bop_dense = bop_active = None
 
                 mac_semantics = (
-                    "linear_role_derived_v1"
+                    "linear_role_derived_v2"
                     if is_linear
                     else (
                         "matmul_physical_exact_v2"

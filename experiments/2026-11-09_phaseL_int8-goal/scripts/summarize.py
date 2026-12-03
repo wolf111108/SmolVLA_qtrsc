@@ -4,7 +4,7 @@ import json
 
 import yaml
 
-from common import (ARMS, QUANT_ARMS, OUT, digest, expected_ids, require,
+from common import (ARMS, QUANT_ARMS, OUT, QUICK, digest, expected_ids, require,
                     weight_bits, write)
 
 
@@ -48,12 +48,12 @@ def aggregate(rows, native):
     return out
 
 
-def expected_runtime_keys():
-    linear, mm = expected_ids()
+def expected_runtime_keys(depths=None, steps=10):
+    linear, mm = expected_ids(depths)
     expected = set()
     for ids, roles in ((linear, ('activation', 'output')), (mm, ('A', 'B', 'O'))):
         for mid, comp in ids.items():
-            for step in (range(10) if comp == 'expert' else [-1]):
+            for step in (range(steps) if comp == 'expert' else [-1]):
                 for role in roles:
                     expected.add((mid, 'denoise' if comp == 'expert' else 'prefill', step, role))
     return expected
@@ -65,10 +65,13 @@ def partition_key(row):
 
 def check_quant(path, episodes, arm):
     require(arm in QUANT_ARMS, 'Expected quantized arm')
-    linear, mm = expected_ids()
+    execution = path / 'execution.json'
+    metadata = json.loads(execution.read_text()) if execution.exists() else {}
+    depths, steps = metadata.get('decoder_depths'), metadata.get('denoising_steps', 10)
+    linear, mm = expected_ids(depths)
     sp = path / 'sparsity'
     manifest = read(sp / 'quantization_manifest.csv')
-    require(len(manifest) == 288 and {r['module_id'] for r in manifest} == set(linear) | set(mm), 'Wrong manifest sites')
+    require(len(manifest) == len(linear) + len(mm) and {r['module_id'] for r in manifest} == set(linear) | set(mm), 'Wrong manifest sites')
     for r in manifest:
         comp, mid = r['component'], r['module_id']
         require(comp == mid.split('.')[0] and r['a_or_A_kind'] == r['o_or_O_kind'] == 'int8'
@@ -77,7 +80,7 @@ def check_quant(path, episodes, arm):
         require(r['w_or_B_kind'] == (f'int{weight_bits(arm, comp)}' if mid in linear else 'int8'), 'Wrong W/B precision')
     rows = read(sp / 'module_sparsity.csv')
     actual = {(r['module_id'], r['phase'], int(r['flow_step']), r['tensor_role']) for r in rows}
-    require(actual == expected_runtime_keys() and len(rows) == 3520, 'Incomplete/duplicate runtime coverage')
+    require(actual == expected_runtime_keys(depths, steps) and len(rows) == len(actual), 'Incomplete/duplicate runtime coverage')
     sidepath = read(sp / 'outlier_sidepath.csv')
     partitions = {partition_key(r): r for r in sidepath}
     require(len(partitions) == len(sidepath), 'Duplicate outlier partition')
@@ -94,14 +97,14 @@ def check_quant(path, episodes, arm):
     # Validate output counters too, but exclude output/O from all primary activation metrics.
     aggregate(rows, True)
     weights = read(sp / 'weight_sparsity_static.csv')
-    require(len(weights) == 224 and {r['module_id'] for r in weights} == set(linear), 'Wrong static weight sites')
+    require(len(weights) == len(linear) and {r['module_id'] for r in weights} == set(linear), 'Wrong static weight sites')
     for r in weights:
         comp = linear[r['module_id']]
         bits = weight_bits(arm, comp)
         require(r['component'] == comp and r['weight_spec'] == f'int{bits}', 'Wrong weight component/spec')
         require(r['stat_semantics'] == 'full_weight_quantized_no_dynamic_outlier_mask', 'Wrong static weight semantics')
         require(int(r['total_bits']) == bits * int(r['total_elements']), 'Wrong static weight bit denominator')
-    report = {'status': 'PASS', 'result': results(path, episodes), 'sites': 288,
+    report = {'status': 'PASS', 'result': results(path, episodes), 'sites': len(manifest),
               'runtime_rows': len(rows), 'weight_rows': len(weights),
               'bit_metric': 'integer sign-aware two-complement, including sign bit',
               'activation_semantics': 'native Linear input + QK/PV A and B; excludes output/O and FP sidepath',
@@ -131,23 +134,27 @@ def summarize():
     from run_arm import check_prepared
     check_prepared()
     reports = {}
+    stage, episodes = ('smoke', 1) if QUICK else ('eval', 10)
     for arm in ARMS:
-        path = OUT / 'eval' / arm
+        path = OUT / stage / arm
         require(json.loads((path / 'completed.json').read_text()) ==
-                {'status': 'PASS', 'stage': 'eval', 'arm': arm}, f'Incomplete {arm}')
+                {'status': 'PASS', 'stage': stage, 'arm': arm}, f'Incomplete {arm}')
         execution = json.loads((path / 'execution.json').read_text())
         require(execution['prepared_sha256'] == digest(OUT / 'prepared.json') and execution['arm'] == arm,
                 'Mismatched run provenance')
         require(execution['mode'] == ('raw' if arm == 'baseline' else 'quant_forward'), 'Wrong evaluated mode')
         cfg = yaml.safe_load((OUT / f'{arm}_resolved.yaml').read_text())
+        if stage == 'smoke':
+            cfg['evaluation']['env']['task_ids'] = [0]
+            cfg['evaluation']['n_episodes'] = 1
         cfg['output_dir'] = str(path)
         require(yaml.safe_load((path / 'config.yaml').read_text()) == cfg, 'Evaluation config mismatch')
         if arm == 'baseline':
-            reports[arm] = {'result': results(path, 10), 'groups': None}
+            reports[arm] = {'result': results(path, episodes), 'groups': None}
         else:
             audit = json.loads((path / 'scale_audit.json').read_text())
             require(audit == json.loads((OUT / 'calibrate' / arm / 'scale_audit.json').read_text()), 'Mismatched calibration')
-            reports[arm] = check_quant(path, 10, arm)
+            reports[arm] = check_quant(path, episodes, arm)
     base = reports['baseline']['result']
     comparison, tasks, sparsity = [], [], []
     for arm, report in reports.items():

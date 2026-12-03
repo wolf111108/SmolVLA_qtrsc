@@ -1,0 +1,11 @@
+# The three arms inherit the Phase L integer quantization and Goal protocols.
+model:
+  type: pi05
+  path: lerobot/pi05_libero_finetuned_v044
+  revision: 7152f13e34c6c115d808aea0e5d08aca74eac14b
+  device: cuda
+  overrides:
+    n_action_steps: 10
+    num_inference_steps: 10
+    compile_model: false
+    gradient_checkpointing: false

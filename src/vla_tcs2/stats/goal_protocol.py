@@ -20,10 +20,10 @@ def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def expected_ids():
+def expected_ids(vlm_layers=16, expert_layers=16):
     linear, mm = {}, {}
-    for comp in ('vlm', 'expert'):
-        for i in range(16):
+    for comp, depth in (('vlm', vlm_layers), ('expert', expert_layers)):
+        for i in range(depth):
             for group, ops in (('self_attn', ('q_proj', 'k_proj', 'v_proj', 'o_proj')),
                                ('mlp', ('gate_proj', 'up_proj', 'down_proj'))):
                 for op in ops:
@@ -34,6 +34,8 @@ def expected_ids():
 
 
 def audit_scales(modules, scale_dir):
+    modules = list(modules)
+    require(bool(modules), 'No quantized modules to audit')
     entries = []
     for m in sorted(modules, key=lambda x: x.module_id):
         for filename in m._scale_file_paths():
@@ -44,6 +46,6 @@ def audit_scales(modules, scale_dir):
             entries.append({'file': path.name, 'module_id': m.module_id,
                             'value': value, 'sha256': digest(path)})
     names = {e['file'] for e in entries}
-    require(len(entries) == len(names) == 864, 'Expected 864 independent scales')
+    require(len(entries) == len(names) == 3 * len(modules), 'Expected three independent scales per site')
     require({p.name for p in scale_dir.glob('*.p')} == names, 'Missing/extra scale files')
     return entries

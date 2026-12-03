@@ -160,7 +160,8 @@ class RTLBitGroupCollector:
     QK/PV B are runtime activations, never static parameters. Weight-side BG
     skipping and BG4 are analytical extensions, not implemented chipds speedups.
     """
-    def __init__(self, pa_values=PA_VALUES):
+    def __init__(self, pa_values=PA_VALUES, num_steps=10):
+        self.num_steps = num_steps
         self.pa_values = tuple(pa_values)
         self.counts = defaultdict(lambda: dict.fromkeys(COUNTERS, 0))
         self.shapes = defaultdict(set)
@@ -186,7 +187,7 @@ class RTLBitGroupCollector:
         ctx = get_runtime_context()
         phase, step = ctx['phase'], ctx['flow_step']
         if (comp == 'vlm' and (phase, step) != ('prefill', -1)) or (
-                comp == 'expert' and (phase != 'denoise' or step not in range(10))):
+                comp == 'expert' and (phase != 'denoise' or step not in range(self.num_steps))):
             raise ValueError(f'Missing/wrong runtime context: {mid}: {ctx}')
         array = code.detach().to(device='cpu', dtype=torch.float32).numpy()
         mask = protected.detach().to(device='cpu').numpy()
