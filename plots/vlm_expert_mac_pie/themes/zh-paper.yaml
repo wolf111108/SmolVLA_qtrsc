@@ -1,0 +1,6 @@
+id: zh-paper@1.0.0
+typography: {family: Noto Sans CJK SC, size_pt: 8, title_pt: 9, math_font: dejavusans}
+series:
+  # Only the fallback is defined here; every pie slice still binds its own
+  # colour through overrides.series in the spec (stable ASCII ids).
+  default: {color: '#3B6FB6'}

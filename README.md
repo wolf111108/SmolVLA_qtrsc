@@ -372,6 +372,7 @@ bash experiments/new_experiment.sh 2026-09-27 phaseL my-topic
 | [`2026-11-09_phaseL_int8-goal`](experiments/2026-11-09_phaseL_int8-goal/docs/experiment_setup.md) | Goal baseline / VLM+Expert A8W8O8 / VLM A8W8O8 + Expert A8W4O8（含 QK/PV INT8），分组件 activation/weight bit sparsity | implemented / pending GPU run |
 | [`2026-11-10_phaseN_bg-p-sweep`](experiments/2026-11-10_phaseN_bg-p-sweep/docs/experiment_setup.md) | 原码幅值 2-bit BG，p=2…128，VLM A8W8O8 + Expert A8W4O8，Goal task 0 × 1 episode | CPU 验证完成 / pending GPU run |
 | [`2026-11-24_phaseP_expert-gate-inputs`](experiments/2026-11-24_phaseP_expert-gate-inputs/README.md) | 从 Goal task 0 的首个 action chunk 抓取 Expert gate_proj 十个去噪步的真实 A8/W4 输入与整数参考输出 | 待 GPU rollout |
+| [`2026-12-01_phaseQ_block-bg`](experiments/2026-12-01_phaseQ_block-bg/docs/results.md) | 单 episode 逐层逐平面 BG 稀疏度：Expert 可省 44.13% digit 发射（`pv` 占 35.7%）、跨层稳定性判定与 18 组 chipds GEMM 采样 | done（采样完成；RTL 回放待执行） |
 
 ### 6.1 硬件建模（Phase J）
 
@@ -392,6 +393,7 @@ OS/WS/IS tile 构建事件计划并按目标评分，搜索结果和时间线保
 | 日期 | 修改内容 |
 |---|---|
 | 2026-09-26 | 校正量化范围（QK/PV MatMul 已实现、384 sites 清单、精度矩阵、`module_id` 命名）；新增稀疏度/计算量统计口径与实验索引；修正环境变量说明与失效文档链接 |
+| 2026-12-02 | 新增 Phase Q（逐层逐平面 BG 稀疏度 + chipds GEMM 采样）到实验索引；记录 Expert 可省 44.13% digit 发射与跨层稳定性判定结论 |
 
 ### Component hardware protocol (v1)
 

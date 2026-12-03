@@ -1,0 +1,33 @@
+schema_version: 1
+id: expert_operator_macs
+kind: pie
+template: pie.standard@1.0.0
+theme: paper@1.0.0
+size: {width_mm: 120, height_mm: 88}
+data:
+  source: ../data/expert_operator_macs.csv
+  format: csv
+encoding:
+  category:
+    field: operator
+    order: [q_proj, k_proj, v_proj, o_proj, gate_proj, up_proj, down_proj, qk, pv]
+  value:
+    field: gmac
+    unit: number
+labels:
+  title: "Expert compute share (54.29 GMAC per sample_actions)"
+options:
+  normalize: true
+  decimals: 2
+  startangle: 90
+overrides:
+  series:
+    q_proj: {color: '#3B6FB6', label: Q proj}
+    k_proj: {color: '#5E9CD3', label: K proj}
+    v_proj: {color: '#8FBEE6', label: V proj}
+    o_proj: {color: '#22508A', label: O proj}
+    gate_proj: {color: '#D68942', label: Gate proj}
+    up_proj: {color: '#E8A961', label: Up proj}
+    down_proj: {color: '#A85F22', label: Down proj}
+    qk: {color: '#4B9B8F', label: QK^T}
+    pv: {color: '#7FC3B8', label: P@V}

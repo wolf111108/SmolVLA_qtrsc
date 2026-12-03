@@ -1,0 +1,27 @@
+schema_version: 1
+id: vlm_block_macs
+kind: pie
+template: pie.standard@1.0.0
+theme: paper@1.0.0
+size: {width_mm: 124, height_mm: 88}
+data:
+  source: ../data/vlm_block_macs.csv
+  format: csv
+encoding:
+  category:
+    field: block
+    order: [attn_proj, mlp, attn_matmul]
+  value:
+    field: gmac
+    unit: number
+labels:
+  title: "VLM compute share (28.80 GMAC per sample_actions)"
+options:
+  normalize: true
+  decimals: 1
+  startangle: 90
+overrides:
+  series:
+    attn_proj: {color: '#3B6FB6', label: Attention projections (Q/K/V/O)}
+    mlp: {color: '#D68942', label: MLP (gate/up/down)}
+    attn_matmul: {color: '#4B9B8F', label: 'Attention MatMul (QK^T, P@V)'}

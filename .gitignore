@@ -37,6 +37,9 @@ nohup.out
 ### 实验输出（整体不进 git，仅本地保留） ###
 outputs/
 
+### 绘图流水线构建产物（可由 scripts+specs+data 重新生成） ###
+plots/*/output/
+
 ### 实验临时生成 config（make_task_configs.py 产物，运行时重新生成） ###
 experiments/*/generated/
 experiments/*/tasks/*/generated/

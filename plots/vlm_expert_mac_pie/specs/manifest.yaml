@@ -1,0 +1,7 @@
+schema_version: 1
+figures:
+  - vlm_operator_macs.yaml
+  - expert_operator_macs.yaml
+  - vlm_block_macs.yaml
+  - expert_block_macs.yaml
+output_directory: ../output
